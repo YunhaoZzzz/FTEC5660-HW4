@@ -20,6 +20,10 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from bs4 import BeautifulSoup
+from rank_bm25 import BM25Okapi
+
+_CORPUS_COMPANIES: set[str] = set()
 
 from dotenv import load_dotenv
 from langchain_core.callbacks import BaseCallbackHandler
@@ -33,6 +37,43 @@ load_dotenv()
 # Your code: add imports, constants and helper functions here.
 # =============================================================================
 
+def _norm_company(s: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"\b(inc\.?|corp\.?|corporation|ltd\.?|limited|plc|llc|co\.?)\b", "", s, flags=re.I)).strip(" ,.-")
+
+def _tokens(s: str) -> list[str]:
+    return re.findall(r"[a-z]+|\d+(?:,\d{3})*(?:\.\d+)?", unicodedata.normalize("NFKC", s).lower())
+
+def _metadata(file_name: str, html: str) -> dict:
+    soup = BeautifulSoup(html, "html.parser")
+    text = soup.get_text(" ", strip=True)
+    heading = soup.find("h1")
+    h = heading.get_text(" ", strip=True) if heading else text[:160]
+    year_match = re.search(r"Annual Report\s+(20\d{2})", text, re.I)
+    year = int(year_match.group(1)) if year_match else None
+    if re.search(r"earnings (?:conference )?call", text, re.I):
+        dtype = "earnings_call"
+    elif re.search(r"results review|equity research", text, re.I):
+        dtype = "research_report"
+    else:
+        dtype = "annual_report"
+    # Research report's first h1 is the issuer; earnings and annual reports also begin with issuer.
+    company = _norm_company(re.split(r"\s*\(|\s*—|\s+-\s+Annual Report", h)[0])
+    if company: _CORPUS_COMPANIES.add(company)
+    if dtype != "annual_report" and year is None:
+        year = int(re.search(r"20\d{2}", text).group()) if re.search(r"20\d{2}", text) else None
+    return {"source": file_name, "company": company, "fiscal_year": year, "doc_type": dtype}
+
+def _split(text: str, limit: int = 1500) -> list[str]:
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text: return []
+    out=[]
+    while len(text)>limit:
+        cut=text.rfind(" ",0,limit)
+        if cut<limit//2: cut=limit
+        out.append(text[:cut]); text=text[cut:].lstrip()
+    if text: out.append(text)
+    return out
+
 
 def table_to_text(table_html: str) -> str:
     """Task 1.1: turn one HTML <table> into text that keeps every value with its row and its column.
@@ -42,8 +83,28 @@ def table_to_text(table_html: str) -> str:
     every cell unchanged, and include the caption (it holds the unit) in the output. Do not call the
     LLM here.
     """
-    ### YOUR CODE HERE
-    return ""
+    soup = BeautifulSoup(table_html, "html.parser")
+    table = soup.find("table") or soup
+    caption = table.find("caption")
+    lines = [caption.get_text(" ", strip=True)] if caption else []
+    rows = table.find_all("tr")
+    headers=[]
+    for ri,row in enumerate(rows):
+        cells=row.find_all(["th","td"], recursive=False)
+        vals=[c.get_text(" ", strip=True) for c in cells]
+        if not vals: continue
+        if ri == 0 and row.find("th"):
+            headers=vals
+            continue
+        label=vals[0]
+        pairs=[]
+        for ci,val in enumerate(vals[1:],1):
+            col=headers[ci] if ci<len(headers) else f"Column {ci}"
+            pairs.append(f"{col}: {val}")
+        line=" | ".join([label]+pairs) if pairs else label
+        if len(line)>400: line=line[:400]
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def chunk_document(file_name: str, html: str) -> list[Document]:
@@ -52,8 +113,15 @@ def chunk_document(file_name: str, html: str) -> list[Document]:
     Every chunk needs the metadata "source" (= file_name), "company", "fiscal_year" (an int) and
     "doc_type" (one of DOC_TYPES). Do not call the LLM here.
     """
-    ### YOUR CODE HERE
-    return []
+    soup=BeautifulSoup(html,"html.parser"); meta=_metadata(file_name,html)
+    for table in soup.find_all("table"):
+        table.replace_with(BeautifulSoup("<p>"+table_to_text(str(table)).replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\n","<br>")+"</p>","html.parser"))
+    chunks=[]
+    for node in soup.find_all(["h1","h2","h3","p","li"]):
+        txt=node.get_text(" ",strip=True)
+        if txt:
+            for piece in _split(txt): chunks.append(Document(page_content=piece,metadata={**meta,"section":node.name}))
+    return chunks
 
 
 def parse_query(question: str) -> dict:
@@ -61,8 +129,18 @@ def parse_query(question: str) -> dict:
 
     The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
     """
-    ### YOUR CODE HERE
-    return {}
+    names=sorted(_CORPUS_COMPANIES,key=len,reverse=True)
+    norm=question.casefold()
+    companies=[n for n in names if re.search(r"(?<!\w)"+re.escape(n)+r"(?!\w)",question,re.I)]
+    ym=re.search(r"(?:FY\s*)?(20\d{2})|31\s+December\s+(20\d{2})",question,re.I)
+    year=int(ym.group(1) or ym.group(2)) if ym else None
+    dtype="earnings_call" if "earnings call" in norm else "research_report" if re.search(r"target price|broker.{0,30}(?:rating|forecast|target)|(?:rating|forecast|results review) (?:does|did|for|in)|12.month target",norm) else "annual_report"
+    if not companies:
+        # Retain unknown issuers too; contiguous title-cased words are the entity surface form.
+        phrases=re.findall(r"\b(?:[A-Z][a-z]+|[A-Z]{2,})(?:\s+(?:[A-Z][a-z]+|[A-Z]{2,})){1,4}\b",question)
+        stop={"Which company","What was","What were","How much","Who was","What target","Which of"}
+        companies=[p for p in phrases if p not in stop and not re.fullmatch(r"FY\s*\d{4}",p)]
+    return {"companies":companies,"fiscal_year":year,"doc_type":dtype}
 
 
 def build_index(chunks: list[Document]) -> Any:
@@ -70,8 +148,9 @@ def build_index(chunks: list[Document]) -> Any:
 
     Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
     """
-    ### YOUR CODE HERE
-    return None
+    docs=list(chunks)
+    return {"docs":docs,"bm25":BM25Okapi([_tokens(d.page_content+" "+str(d.metadata)) for d in docs]) if docs else None,
+            "companies":sorted({d.metadata.get("company","") for d in docs},key=len,reverse=True)}
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -79,8 +158,30 @@ def retrieve(index: Any, question: str) -> list[Document]:
 
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
-    ### YOUR CODE HERE
-    return []
+    q=parse_query(question); docs=index["docs"]
+    if not docs:return []
+    # Resolve requested entities and reject absent company/year up front.
+    known={re.sub(r"\s+"," ",_norm_company(c)).casefold():c for c in index["companies"]}
+    matched=[]
+    for name in q["companies"]:
+        key=re.sub(r"\s+"," ",_norm_company(name)).casefold()
+        if key not in known:return []
+        matched.append(known[key])
+    if not matched:return []
+    candidates=[(i,d) for i,d in enumerate(docs) if d.metadata.get("company") in matched and (q["fiscal_year"] is None or d.metadata.get("fiscal_year")==q["fiscal_year"] or (d.metadata.get("doc_type")=="annual_report" and d.metadata.get("fiscal_year")==q["fiscal_year"]+1)) and (q["doc_type"]=="annual_report" or d.metadata.get("doc_type")==q["doc_type"])]
+    if not candidates:return []
+    terms=_tokens(question); scores=index["bm25"].get_scores(terms)
+    ranked=sorted(candidates,key=lambda it:scores[it[0]],reverse=True)
+    # Require lexical evidence, guarding against fabricated/undisclosed facts.
+    if not terms or max(scores[i] for i,_ in ranked)<=0:return []
+    selected=[]
+    for company in matched:
+        best=next(((i,d) for i,d in ranked if d.metadata.get("company")==company),None)
+        if best and best[1] not in selected:selected.append(best[1])
+    for _,d in ranked:
+        if d not in selected:selected.append(d)
+        if len(selected)>=MAX_RETRIEVED:break
+    return selected[:MAX_RETRIEVED]
 
 
 # =============================================================================
